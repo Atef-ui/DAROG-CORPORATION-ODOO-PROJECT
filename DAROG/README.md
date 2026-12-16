@@ -1,69 +1,224 @@
-# Darog Corporation (Odoo 18)
+# Darog Corporation — Export Documents for Odoo 18
 
-Export orders for garment accessories, and the full back-to-back L/C document set printed from each order.
+![Odoo 18](https://img.shields.io/badge/Odoo-18.0-714B67)
+![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB)
+![Tests](https://img.shields.io/badge/tests-15-brightgreen)
 
-## Layout
+A custom Odoo 18 app that turns **one export order into the complete back-to-back L/C document set**:
+seven bank-ready PDFs, numbered, totalled, printed on the company letterhead and emailed from Odoo.
+
+Built for, and in daily use at, **Darog Corporation**, a Bangladeshi supplier of garment accessories
+(poly bags, tissue paper, card board, gum tape) to export garment factories.
+
+---
+
+## The problem
+
+Every export order shipped under a back-to-back Letter of Credit needs the same seven documents, and the bank
+rejects the set if one figure disagrees with another:
+
+| # | Document | Printed on letterhead |
+|---|---|---|
+| 1 | Proforma Invoice | ✅ |
+| 2 | Commercial Invoice | ✅ |
+| 3 | Bill of Exchange | — |
+| 4 | Delivery Challan | ✅ |
+| 5 | Packing List | ✅ |
+| 6 | Certificate of Origin | — |
+| 7 | Transportation document | — |
+
+Typed by hand in Word and Excel, that meant re-entering the same L/C numbers, dates, line items, totals and the
+amount in words seven times per order, and tracking invoice numbers per customer in a notebook.
+
+## The solution
+
+Enter the order once. Odoo works out everything else and prints all seven documents from the same data,
+so they always agree.
+
+- **Orders** — recipient (L/C opener), buyer, banks, L/C and export L/C numbers and dates, P.O. / styling / booking numbers, weights, and order lines.
+- **Automatic invoice numbering** — per recipient, per year (`DC/2026/007`, `DC/CI/2026/007`). A recipient's first year continues from its old paper numbering; every new year restarts at 1. One button renumbers the whole history.
+- **Derived dates** — the delivery challan date and delivery date follow from the L/C issuing date.
+- **Three kinds of order line** — standard items (L × W), poly bags (L + adhesive × W) and gum tape (rolls or yards). The line type is guessed from the item name, picks which size fields to show, and decides how the line counts in the totals (dozens vs. rolls/yards).
+- **Amount in words** — in the exact wording the bank expects: `... DOLLARS & CENTS ... ONLY`.
+- **Regulatory numbers on demand** — per order, choose which of the recipient's TIN, BIN, IRC, ERC, Bond Reg, Bank BIN and reference numbers appear on the documents.
+- **Profit report** — each order line keeps its own cost price in local currency; Odoo converts it at the company's exchange rate and shows revenue, cost, profit and margin, grouped by recipient, buyer, month or status, with totals.
+- **Letterhead** — four documents are printed on the company pad (a PDF letterhead), so printed and emailed copies look identical.
+- **Always one page** — long orders are shrunk evenly until the document fits on one page (see below).
+- **Send by Email** — one window emails any of the seven PDFs to the customer, To pre-filled, documents ticked, files named like `Commercial Invoice - DC-CI-2026-006.pdf`.
+- **PDFs open in a new tab** instead of downloading.
+
+## Screenshots
+
+<!-- Add screenshots taken on a database with demo data, never real customer orders. -->
+
+| Order form | Commercial Invoice (PDF) | Profit report |
+|---|---|---|
+| ![Order form](../docs/screenshots/order-form.png) | ![Commercial Invoice](../docs/screenshots/commercial-invoice.png) | ![Profit report](../docs/screenshots/profit.png) |
+
+## Technical highlights
+
+What makes this more than a set of QWeb templates:
+
+**One-page auto-fit by binary search** (`models/ir_actions_report.py`).
+wkhtmltopdf has no "fit to page" option. When a document runs over one page, the module renders it again with a
+CSS `zoom` injected into the HTML, and narrows the scale with a bounded binary search: a document spread over *n*
+pages fits at roughly 1/*n* to 1/(*n*−1) of its size, so four extra renders find the largest size that fits to
+within about 3 %. A 40-line order prints at about 75 %, a 100-line order at about 45 %. Orders that already fit
+are rendered once; below 35 % (`MIN_SCALE`) it stays readable and continues on a second page.
+
+**PDF letterhead merge.** After rendering, each page is laid over a fresh copy of `Pad.pdf`, whose crop box is
+scaled to cover the page. It runs on PyPDF2 1.x, PyPDF2 2.x and pypdf, all supported by Odoo, and a broken
+pad file logs an error instead of stopping printing. The **DAROG Pad** paper format keeps text clear of the
+letterhead's header and footer.
+
+**Invoice numbering that survives migration.** Numbers are assigned in `create()` per (recipient, year), batch-safe
+for `create_multi`, seeded from a recipient's paper-era starting number, with a backfill action that rebuilds
+the sequence chronologically.
+
+**Reporting with stored computes.** Profit, cost and margin are stored computed fields with `sum` / `avg`
+aggregators on a dedicated `darog.profit` model, so the Profit screen groups and totals without custom SQL.
+A data hook backfills rows for orders created before the feature existed.
+
+**Costs frozen per order.** An order line copies the item's default cost when the item is chosen
+(`precompute` + editable compute); changing an item's price later never alters past orders.
+
+**Frontend.** A small JavaScript handler in Odoo's report-handler registry (`static/src/js/open_pdf_in_tab.js`) opens Darog reports in a new tab and
+falls back to Odoo's download when pop-ups are blocked.
+
+**Tested.** 15 `TransactionCase` tests cover numbering, totals and words, dates, profit grouping, rendering
+every report, the letterhead merge, one-page fitting of long orders, and the email wizard.
+
+## Data model
+
+```mermaid
+erDiagram
+    DAROG_COMPANY ||--o{ DAROG_ORDER : issues
+    DAROG_RECIPIENT ||--o{ DAROG_ORDER : "opens L/C for"
+    DAROG_RECIPIENT ||--o{ DAROG_BANK : "banks with"
+    DAROG_BUYER ||--o{ DAROG_ORDER : "buys"
+    DAROG_ORDER ||--o{ DAROG_MEASUREMENT : "order lines"
+    DAROG_ORDER ||--o{ DAROG_BOOKING : "P.O. / booking nos"
+    DAROG_ORDER ||--|| DAROG_PROFIT : "profit row"
+    DAROG_ITEM ||--o{ DAROG_MEASUREMENT : "item on line"
+```
+
+| Model | Purpose |
+|---|---|
+| `darog.order` | Export order: parties, L/C data, dates, totals, numbering, profit |
+| `darog.measurement` | Order line: item, size, quantity, unit price, cost price |
+| `darog.item` | Product, line type, default cost |
+| `darog.reciepent` | L/C opener with TIN/BIN/IRC/ERC/Bond numbers and starting invoice no. (spelling kept so existing databases keep their data) |
+| `darog.company` | Issuing company: HS code, Certificate of Origin banner, exchange rate, email sender name |
+| `darog.bank`, `darog.buyer`, `darog.booking` | Supporting records |
+| `darog.profit` | One row per order for the Profit report |
+| `darog.send.documents` | Send by Email wizard |
+
+## Installation
+
+Requirements: Odoo 18 (Community is enough), PostgreSQL, and
+[wkhtmltopdf 0.12.6 (patched Qt)](https://github.com/wkhtmltopdf/packaging/releases), as for any Odoo PDF report.
+The module depends only on `base` and `web`.
+
+```bash
+# 1. Put the module on the addons path
+git clone <this repo> /path/to/custom_addons/DAROG
+
+# 2. Install it in a database
+./odoo-bin -c odoo.conf -d <database> --addons-path=<odoo>/addons,/path/to/custom_addons -i DAROG
+```
+
+Then open **Darog** in the Odoo app menu and fill in **Configuration > Companies** (name, address, logo,
+Certificate of Origin banner, HS code, exchange rate) before the first order.
+
+### Upgrading
+
+Model and field names are stable, so existing data carries over:
+
+```bash
+./odoo-bin -c odoo.conf -d <database> -u DAROG --stop-after-init
+```
+
+## Using it
+
+1. **Configuration** — add your company, items (with default cost), banks and buyers.
+2. **Recipients** — add each L/C opener with its registration numbers, email and **Starting Invoice No**.
+3. **Orders > New** — pick the recipient, enter L/C details and order lines. The invoice number, dates, totals and amount in words fill in automatically.
+4. **Print** — choose any of the seven documents; the PDF opens in a new tab.
+5. **Send by Email** — tick the documents and send them to the customer.
+6. **Profit** — group by recipient, buyer or month to see revenue, cost, profit and margin.
+
+## Configuration notes
+
+### Invoice numbers
+Numbers run per recipient and per year of the proforma invoice date. A recipient's first year continues
+from its **Starting Invoice No**; every new year restarts at 1. **Renumber All Invoices** on the order form
+rebuilds every number from scratch.
+
+### Letterhead (pad)
+Proforma Invoice, Commercial Invoice, Delivery Challan and Packing List are printed on
+`static/src/img/Pad.pdf`, placed behind every page after the PDF is made, so printed and emailed copies both
+have it. The **DAROG Pad** paper format uses a 45 mm top margin (the pad's header ends at 40.6 mm) and a 23 mm
+bottom margin (its footer starts at 279.2 mm).
+
+To use another letterhead, replace `Pad.pdf` (its crop box is scaled to cover the A4 page) and restart Odoo.
+If the new header or footer is taller, raise the margins in `reports/darog_pad.xml`.
+Printing on pre-printed pad paper? The PDF already contains the pad, so use plain paper.
+
+### Email
+Mail goes out through the first server in **Configuration > Outgoing Email Server** (admins only).
+For Gmail: host `smtp.gmail.com`, port 465, SSL/TLS, username = the Gmail address, password = a 16-letter
+[App Password](https://myaccount.google.com/apppasswords) (2-Step Verification must be on). Use
+**Test Connection** to check it. **Email Sender Name** on the company sets the name customers see.
+
+### Printing troubleshooting
+If printing hangs, wkhtmltopdf can't reach the server at `web.base.url`. Set the system parameter
+`report.url` to an address the server itself can reach, e.g. `http://127.0.0.1:8069`.
+If the browser blocks the new tab, Odoo downloads the PDF instead.
+
+## Running the tests
+
+```bash
+./odoo-bin -c odoo.conf -d <test database> -i DAROG --test-enable --test-tags=/DAROG --stop-after-init
+```
+
+Use a throwaway database: installing the module there with `--test-enable` runs the tests in rolled-back
+transactions, but it still installs the module.
+
+## Project layout
 
 | Path | What it does |
 | --- | --- |
-| `models/darog_order.py` | Orders: parties, L/C dates, totals, amount in words, profit and invoice numbering. |
-| `models/darog_measurement.py` | Order lines (item, size, quantity, price). |
-| `models/darog_item.py` | Items. The line type (standard / poly bag / gum tape) is guessed from the name and can be edited; it decides which size fields an order line shows and how totals count it. |
-| `models/darog_recipient.py` | Recipients (the L/C openers), their registration numbers, banks and starting invoice number. |
-| `models/darog_company.py` | Your company: HS code and banner for the Certificate of Origin, cost exchange rate. |
-| `models/darog_bank.py`, `darog_booking.py`, `darog_buyer.py`, `darog_profit.py` | Supporting records. |
-| `wizard/darog_send_documents.py` | **Send by Email** window: emails an order's PDF documents to any address. |
-| `views/` | Screens and menus. |
-| `reports/darog_reports*.xml` | Paper format and the Print menu entries. |
-| `reports/darog_templates*.xml` | The printed documents, one file each. |
-| `reports/darog_pad.xml`, `models/ir_actions_report.py` | Prints the company pad behind the documents (see below). |
-| `tests/` | Run with `--test-enable --test-tags=/DAROG`. |
+| `models/darog_order.py` | Orders: parties, L/C dates, totals, amount in words, profit, invoice numbering |
+| `models/darog_measurement.py` | Order lines (item, size, quantity, price, cost) |
+| `models/darog_item.py` | Items and their line type |
+| `models/darog_recipient.py` | Recipients, registration numbers, banks, starting invoice number |
+| `models/darog_company.py` | Company: HS code, Certificate of Origin banner, exchange rate |
+| `models/darog_profit.py` | Profit report rows |
+| `models/ir_actions_report.py` | Letterhead merge and one-page auto-fit |
+| `models/darog_bank.py`, `darog_booking.py`, `darog_buyer.py` | Supporting records |
+| `wizard/darog_send_documents.py` | **Send by Email** window |
+| `views/` | Screens and menus |
+| `reports/darog_reports*.xml` | Paper formats and Print menu entries |
+| `reports/darog_templates*.xml` | The seven QWeb document templates, one file each |
+| `reports/darog_pad.xml` | **DAROG Pad** paper format |
+| `static/src/js/open_pdf_in_tab.js` | Open reports in a new tab |
+| `static/src/css/`, `static/fonts/` | Report fonts (Tinos, metric-compatible with Times New Roman) and pad styles |
+| `tests/test_darog.py` | Automated tests |
 
-## Invoice numbers
+## Need something like this?
 
-Numbers run per recipient and per year of the proforma invoice date.
-A recipient's first year continues from its **Starting Invoice No**; every new year restarts at 1.
-New orders get the next number automatically. **Renumber All Invoices** on the order form rebuilds every number from scratch.
+This module was designed and built by **Atef** — requirements, data model, reports, PDF processing and tests.
 
-## Printing
+I build custom Odoo modules: document generation and QWeb reports, PDF letterheads and stamps, workflow apps,
+numbering and accounting rules, email automation, and data migration from spreadsheets into Odoo.
+If your business still types the same data into several documents, get in touch:
 
-Documents open in a new browser tab (`static/src/js/open_pdf_in_tab.js`); if the browser blocks the tab, Odoo downloads the PDF instead.
-If printing hangs, wkhtmltopdf can't reach the server at `web.base.url`. Set the system parameter
-`report.url` to an address the server itself can reach, e.g. `http://127.0.0.1:8069`.
+- GitHub: [@Atef-ui](https://github.com/Atef-ui)
+- LinkedIn: `<your LinkedIn>`
+- Upwork / Fiverr: `<your profile>`
+- Email: `<your contact email>`
 
-## Pad (letterhead)
+## License
 
-Proforma Invoice, Commercial Invoice, Delivery Challan and Packing List are printed on the
-company pad, `static/src/img/Pad.pdf`: it is placed behind every page after the PDF is made, so printing and
-emailing both get it. Bill of Exchange, Certificate of Origin and Transportation stay plain.
-
-The paper format **DAROG Pad** keeps the text clear of the pad on every page: 45 mm top margin (the pad's
-header ends at 40.6 mm) and 23 mm bottom margin (its footer starts at 279.2 mm).
-
-**One page.** Proforma Invoice, Commercial Invoice, Delivery Challan and Packing List always fit on one page.
-If an order is too long, the document is made again, shrunk evenly (text and spacing together), at the
-largest size that fits — a 40-line order prints at about 75 %, a 100-line order at about 45 %. Orders that
-already fit are made once, at full size. The smallest size is 35 % (`MIN_SCALE` in
-`models/ir_actions_report.py`); anything longer than that continues on a second page.
-
-To change the pad, replace `Pad.pdf` (its crop box is scaled to cover the A4 page) and restart Odoo. If the new pad's
-header or footer is taller, raise the margins in `reports/darog_pad.xml`.
-Printing on pre-printed pad paper? The PDF already contains the pad, so use plain paper.
-
-## Sending documents by email
-
-**Send by Email** on an order opens a window to email its PDFs to any address (several allowed, separated by commas, plus Cc).
-To is pre-filled from the recipient's **Email**; tick which documents to attach. Each PDF is the same as the printed one,
-named like `Commercial Invoice - DC-CI-2026-006.pdf`.
-
-Mail goes out through the first server in **Configuration > Outgoing Email Server** (admins only).
-For Gmail: host `smtp.gmail.com`, port 465, SSL/TLS, username = the Gmail address, password = a 16-letter
-App Password from https://myaccount.google.com/apppasswords (2-Step Verification must be on). Use **Test Connection** to check it.
-
-## Upgrading an existing database
-
-Model and field names are unchanged, so existing data carries over. Restart Odoo, then upgrade the module:
-
-```
-./odoo-bin -c <your config> -d <database> -u DAROG --stop-after-init
-```
+See the `LICENSE` file at the root of the repository. The bundled Tinos fonts are under
+`static/fonts/LICENSE.txt` (Apache 2.0).
